@@ -13,8 +13,11 @@ funciona sin internet.
 - **Clasifica** cada imagen con categoría, subcategoría, descripción, etiquetas y
   texto visible (OCR básico).
 - **Busca** por significado, en español: «mi perro en la playa», «recibos de gasolina».
-- **Detecta duplicados exactos**, aunque tengan otro nombre.
-- **Propone una organización** en carpetas que revisas antes de aplicarla.
+- **Detecta duplicados exactos** e **imágenes visualmente muy similares**, eligiendo la mejor
+  como propuesta para enviar las demás a la Papelera de reciclaje.
+- **Genera un catálogo de personas** detectando y agrupando rostros localmente (SCRFD + ArcFace) para encontrar todas las fotos donde aparece cada persona.
+- **Propone una organización** en carpetas que revisas antes de aplicarla y arrastra los archivos
+  asociados (`.CR3`, `.CR2`, `.NEF`, `.ARW`, `.DNG`, `.XMP`, `.AAE`, etc.).
 - **Mueve los archivos** sin sobrescribir ni borrar nada, y puede deshacerlo.
 
 ## Requisitos
@@ -47,9 +50,10 @@ Haz doble clic en `Iniciar.bat`, o ejecuta `.venv\Scripts\python run.py`. Se abr
 1. **Análisis:** elige tus carpetas y pulsa *Analizar*. Puedes cancelar cuando quieras:
    al volver a analizar, se retoma donde quedó.
 2. **Biblioteca:** explora por categorías, busca y corrige lo que haga falta.
-3. **Organizar:** elige un destino y una estructura, revisa la propuesta y confirma.
-4. **Duplicados:** elige qué copia conservar en cada grupo.
-5. **Categorías:** adapta la lista a tus fotos. Conviene hacerlo *antes* de analizar,
+3. **Personas:** detecta rostros en las fotos analizadas, agrúpalos por persona, ponles nombre, fusiona duplicados o corrige rostros y consulta todas las fotos donde sale cada uno.
+4. **Organizar:** elige un destino y una estructura, revisa la propuesta y confirma.
+5. **Duplicados:** elige qué copia conservar en cada grupo.
+6. **Categorías:** adapta la lista a tus fotos. Conviene hacerlo *antes* de analizar,
    porque los cambios solo aplican a las imágenes que aún no se han clasificado.
 
 ## Cómo funciona
@@ -149,7 +153,9 @@ Para cambiar de modelo, ajusta las rutas de `gemma` y `embedding`. Solo
 
 - La detección de duplicados es exacta: una foto recomprimida o redimensionada no cuenta como
   duplicado, aunque aparece en *Imágenes parecidas*.
-- Los archivos asociados (`.xmp`, `.aae`, vídeos de Live Photo) no se mueven con su imagen.
+- Los vídeos de Live Photo (`.mov`) no se mueven automáticamente con su foto, aunque los RAW
+  (`.CR3`, `.CR2`, `.NEF`, `.ARW`, `.DNG`, etc.) y sidecars (`.xmp`, `.aae`) configurados en
+  `organization.companion_extensions` sí se mueven, deshacen y envían a la papelera junto con su imagen.
 - El OCR es básico. Para documentos con letra pequeña, sube `gemma.image_tokens` a 560 o 1120.
 - La búsqueda siempre muestra lo más parecido, aunque no exista nada realmente relacionado.
 

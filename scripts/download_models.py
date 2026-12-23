@@ -42,6 +42,13 @@ LLAMA_ARCHIVES = {
         "738f8c251ac22b70c3ae6f83a10cf222725df0395246a2cf58f32bdb85fbe668",
 }
 
+FACES_ZIP_URL = "https://github.com/deepinsight/insightface/releases/download/v0.7/buffalo_l.zip"
+FACES_ZIP_SHA256 = "80ffe37d8a5940d59a7384c201a2a38d4741f2f3c51eef46ebb28218a7b0ca2f"
+FACES_FILES = {
+    "det_10g.onnx": "5838f7fe053675b1c7a08b633df49e7af5495cee0493c7dcf6697200b85b5b91",
+    "w600k_r50.onnx": "4c06341c33c2ca1f86781dab0e829f88ad5b64be9fba56e56bc9ebdefc619e43",
+}
+
 
 def sha256_of(path: Path) -> str:
     digest = hashlib.sha256()
@@ -63,14 +70,14 @@ def verify(path: Path, expected: str) -> None:
 def download_embedding_model() -> None:
     target = MODELS_DIR / "embeddinggemma-2"
     weights = target / "model.safetensors"
-    print(f"[1/3] EmbeddingGemma 2 -> {target}")
+    print(f"[1/4] EmbeddingGemma 2 -> {target}")
     snapshot_download(EMBEDDING_REPO, revision=EMBEDDING_REVISION, local_dir=target)
     verify(weights, EMBEDDING_WEIGHTS_SHA256)
 
 
 def download_gemma() -> None:
     target = MODELS_DIR / "gemma-4-e2b-q4"
-    print(f"[2/3] Gemma 4 E2B Q4 -> {target}")
+    print(f"[2/4] Gemma 4 E2B Q4 -> {target}")
     for filename, expected in GEMMA_FILES.items():
         path = Path(hf_hub_download(GEMMA_REPO, filename, revision=GEMMA_REVISION, local_dir=target))
         verify(path, expected)
@@ -90,7 +97,7 @@ def download_llama_server() -> None:
     target = TOOLS_DIR / "llama.cpp"
     binary = target / "llama-server.exe"
     marker = target / f".version-{LLAMA_TAG}"
-    print(f"[3/3] llama.cpp {LLAMA_TAG} -> {target}")
+    print(f"[3/4] llama.cpp {LLAMA_TAG} -> {target}")
     if binary.exists() and marker.exists():
         return
 
@@ -113,12 +120,43 @@ def download_llama_server() -> None:
     shutil.rmtree(archives_dir)
 
 
+def download_face_models() -> None:
+    target = MODELS_DIR / "faces"
+    print(f"[4/4] InsightFace buffalo_l -> {target}")
+    if all((target / name).exists() and sha256_of(target / name) == digest for name, digest in FACES_FILES.items()):
+        return
+
+    archives_dir = TOOLS_DIR / "downloads"
+    archives_dir.mkdir(parents=True, exist_ok=True)
+    archive = archives_dir / "buffalo_l.zip"
+    if not archive.exists() or sha256_of(archive) != FACES_ZIP_SHA256:
+        download_file(FACES_ZIP_URL, archive)
+    verify(archive, FACES_ZIP_SHA256)
+
+    target.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(archive) as bundle:
+        for member in bundle.infolist():
+            filename = Path(member.filename).name
+            if filename not in FACES_FILES:
+                continue
+            destination = target / filename
+            with bundle.open(member) as source, destination.open("wb") as out:
+                shutil.copyfileobj(source, out)
+    for filename, expected in FACES_FILES.items():
+        path = target / filename
+        if not path.exists():
+            raise SystemExit(f"El paquete buffalo_l.zip no contiene {filename}.")
+        verify(path, expected)
+    archive.unlink(missing_ok=True)
+
+
 def main() -> int:
     MODELS_DIR.mkdir(exist_ok=True)
     TOOLS_DIR.mkdir(exist_ok=True)
     download_embedding_model()
     download_gemma()
     download_llama_server()
+    download_face_models()
     print("Modelos y llama-server listos.")
     return 0
 

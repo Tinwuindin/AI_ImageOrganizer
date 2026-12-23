@@ -79,3 +79,31 @@ organization:
   # 0.9 marca el 6 % y el 76 %.
   min_confidence: 0.8
   duplicates_folder: _Duplicados
+  # Archivos asociados con el mismo nombre base en la misma carpeta (ej. RAW + JPG)
+  # que se mueven, se deshacen y se envían a la papelera junto con su imagen.
+  companion_extensions: [.cr3, .cr2, .nef, .arw, .dng, .orf, .rw2, .raf, .xmp, .aae]
+
+faces:
+  detector_path: models/faces/det_10g.onnx
+  recognizer_path: models/faces/w600k_r50.onnx
+  model_name: insightface/buffalo_l
+  dimension: 512
+  det_size: 640
+  # Confianza mínima para aceptar una detección de rostro.
+  det_threshold: 0.55
+  # Tamaño mínimo del rostro (en píxeles de la imagen normalizada) para ignorar caras lejanas.
+  min_face_size: 36
+  # Similitud coseno mínima para asignar un rostro nuevo a una persona existente.
+  match_threshold: 0.50
+  # Similitud coseno mínima (enlace promedio) para agrupar rostros nuevos entre sí.
+  cluster_threshold: 0.52
+  min_cluster_size: 1
+  crop_size: 224
+  checkpoint_every: 64
+  threads: 4
+
+similar_groups:
+  # Similitud visual combinada mínima (dHash + estructura RGB) para agrupar tomas muy similares.
+  threshold: 0.90
+  # Vecinos más cercanos consultados en FAISS por imagen para buscar candidatas.
+  neighbors: 20

@@ -104,6 +104,32 @@ class OrganizationConfig:
     min_subcategory_size: int = 5
     min_confidence: float = 0.8
     duplicates_folder: str = "_Duplicados"
+    companion_extensions: tuple[str, ...] = (
+        ".cr3", ".cr2", ".nef", ".arw", ".dng", ".orf", ".rw2", ".raf", ".xmp", ".aae",
+    )
+
+
+@dataclass(frozen=True)
+class FacesConfig:
+    detector_path: Path = Path("models/faces/det_10g.onnx")
+    recognizer_path: Path = Path("models/faces/w600k_r50.onnx")
+    model_name: str = "insightface/buffalo_l"
+    dimension: int = 512
+    det_size: int = 640
+    det_threshold: float = 0.55
+    min_face_size: int = 36
+    match_threshold: float = 0.50
+    cluster_threshold: float = 0.52
+    min_cluster_size: int = 1
+    crop_size: int = 224
+    checkpoint_every: int = 64
+    threads: int = 4
+
+
+@dataclass(frozen=True)
+class SimilarGroupsConfig:
+    threshold: float = 0.90
+    neighbors: int = 20
 
 
 @dataclass(frozen=True)
@@ -117,6 +143,8 @@ class AppConfig:
     classification: ClassificationConfig = field(default_factory=ClassificationConfig)
     search: SearchConfig = field(default_factory=SearchConfig)
     organization: OrganizationConfig = field(default_factory=OrganizationConfig)
+    faces: FacesConfig = field(default_factory=FacesConfig)
+    similar_groups: SimilarGroupsConfig = field(default_factory=SimilarGroupsConfig)
     root: Path = PROJECT_ROOT
 
     def resolve(self, path: Path) -> Path:
@@ -138,6 +166,14 @@ class AppConfig:
     @property
     def thumbnails_dir(self) -> Path:
         return self.data_dir / "thumbnails"
+
+    @property
+    def face_index_path(self) -> Path:
+        return self.data_dir / "faces.index"
+
+    @property
+    def face_crops_dir(self) -> Path:
+        return self.data_dir / "faces"
 
 
 def _build(cls: type, data: dict[str, Any], location: str) -> Any:

@@ -1,6 +1,6 @@
 // Biblioteca: navegación por categorías, búsqueda en lenguaje natural y detalle.
 
-import { api, previewUrl, thumbnailUrl } from '../api.js';
+import { api, faceCropUrl, previewUrl, thumbnailUrl } from '../api.js';
 import {
   emptyState, formatBytes, formatDate, formatNumber, h, icon, plural, replace, showError, toast,
 } from '../dom.js';
@@ -315,6 +315,7 @@ export function openDetail(items, startIndex, { categories, onChange }) {
       class: 'input', value: item.subcategory ?? '', 'aria-label': 'Subcategoría', maxLength: 80,
     });
     const similar = h('div', { class: 'mini-grid' });
+    const detectedPeople = h('div');
 
     replace(info,
       h('div', { class: 'close-row' },
@@ -350,8 +351,31 @@ export function openDetail(items, startIndex, { categories, onChange }) {
         h('button', { class: 'button', type: 'submit' }, 'Guardar'),
       ),
       h('dl', null, metadataRows(item)),
+      detectedPeople,
       h('div', null, h('h3', null, 'Imágenes parecidas'), similar),
     );
+
+    api(`/api/people/by-image/${item.id}`).then(({ faces }) => {
+      const seen = new Set();
+      const people = faces.filter((face) => face.person_id && !seen.has(face.person_id) && seen.add(face.person_id));
+      if (!people.length) {
+        replace(detectedPeople);
+        return;
+      }
+      replace(detectedPeople,
+        h('h3', null, 'Personas en esta foto'),
+        h('div', { class: 'person-chips' }, people.map((face) => h('button', {
+          class: 'person-chip',
+          onClick: () => {
+            dialog.close();
+            window.location.hash = `#/personas/${face.person_id}`;
+          },
+        },
+          h('img', { src: faceCropUrl(face.cover_face_id ?? face.id), alt: '', loading: 'lazy' }),
+          h('span', null, face.person_name || `Sin nombre #${face.person_id}`),
+        ))),
+      );
+    }).catch(() => replace(detectedPeople));
 
     api(`/api/images/${item.id}/similar`, { params: { limit: 8 } }).then(({ results }) => {
       replace(similar, results.map((match) => h('button', {

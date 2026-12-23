@@ -2,7 +2,7 @@
 
 import { api, pickFolder } from '../api.js';
 import {
-  formatDuration, formatNumber, h, icon, plural, progressBar, replace, showError,
+  confirmDialog, formatDuration, formatNumber, h, icon, plural, progressBar, replace, showError,
   storedValue, storeValue, toast,
 } from '../dom.js';
 import { jobIsActive, jobStarted } from '../jobs.js';
@@ -29,6 +29,7 @@ export function mountAnalysis(root) {
   });
   const startButton = h('button', { class: 'button primary', onClick: start }, 'Analizar');
   const cancelButton = h('button', { class: 'button danger', onClick: cancel, hidden: true }, 'Cancelar');
+  const resetButton = h('button', { class: 'button danger', onClick: resetOrganizer }, 'Reiniciar desde cero');
   const requirements = h('div');
   const stages = h('div', { class: 'stages' });
   const stagesNote = h('p', { class: 'muted small' });
@@ -61,6 +62,11 @@ export function mountAnalysis(root) {
     h('section', { class: 'card' }, h('h2', null, 'Progreso'), stagesNote, stages),
     results,
     problems,
+    h('section', { class: 'card' },
+      h('h2', null, 'Reiniciar organizador'),
+      h('p', { class: 'muted small' }, 'Elimina la base de datos, los índices, las miniaturas, el historial de planes y el catálogo de personas para empezar desde cero. Tus fotos originales en disco no se borran ni se modifican.'),
+      h('div', { class: 'row' }, resetButton),
+    ),
   ));
 
   function addFolder(path) {
@@ -103,6 +109,36 @@ export function mountAnalysis(root) {
     startButton.textContent = active && job.kind === 'analysis' ? 'Analizando…' : 'Analizar';
     cancelButton.hidden = !active || job.kind !== 'analysis';
     cancelButton.disabled = job?.state === 'cancelling';
+    resetButton.disabled = active;
+  }
+
+  async function resetOrganizer() {
+    const accepted = await confirmDialog({
+      title: '¿Reiniciar el organizador desde cero?',
+      body: 'Se borrarán la base de datos, las clasificaciones, las miniaturas, el catálogo de personas y el historial de planes. Ninguna foto original en tu disco será borrada ni movida.',
+      accept: 'Sí, reiniciar todo',
+      danger: true,
+    });
+    if (!accepted) return;
+    try {
+      await api('/api/system/reset', { method: 'POST' });
+      roots = [];
+      try {
+        localStorage.removeItem(STORAGE_KEY);
+        localStorage.removeItem('organizador.destino');
+      } catch {
+        // Ignorar si localStorage no está disponible.
+      }
+      job = null;
+      renderFolders();
+      renderStages();
+      renderResults();
+      renderProblems();
+      window.dispatchEvent(new CustomEvent('organizador:reset'));
+      toast('Organizador reiniciado desde cero.');
+    } catch (error) {
+      showError(error);
+    }
   }
 
   async function start() {

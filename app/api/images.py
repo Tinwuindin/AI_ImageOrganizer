@@ -18,7 +18,9 @@ from app.context import AppContext
 from app.core.thumbnails import encode_jpeg, open_normalized, thumbnail_path
 from app.database.models import ImageFilters, ImageRecord
 from app.engine.duplicate_detector import promote_copy
+from app.engine.similar_groups import find_similar_groups
 from app.engine.similarity import similar_images
+from app.services.deletion import delete_images_safely
 
 router = APIRouter(prefix="/api/images", tags=["imágenes"])
 
@@ -44,6 +46,10 @@ class ClassificationUpdate(BaseModel):
 
 class KeepCopy(BaseModel):
     image_id: int
+
+
+class ImageIdsRequest(BaseModel):
+    image_ids: list[int] = Field(min_length=1, max_length=5000)
 
 
 @router.get("")
@@ -100,6 +106,54 @@ def keep_copy(group_id: int, body: KeepCopy, request: Request) -> dict[str, bool
     if not promote_copy(ctx.repository, ctx.vectors, group_id, body.image_id):
         raise HTTPException(404, "Esa copia no pertenece al grupo.")
     return {"ok": True}
+
+
+@router.get("/similar-groups")
+def similar_groups(
+    request: Request,
+    threshold: float | None = Query(default=None, ge=0.70, le=0.99),
+) -> dict[str, Any]:
+    """Agrupa imágenes visualmente muy similares y propone la mejor de cada grupo."""
+    ctx = context(request)
+    effective = threshold if threshold is not None else ctx.config.similar_groups.threshold
+    return find_similar_groups(
+        ctx.repository,
+        ctx.vectors,
+        ctx.config.thumbnails_dir,
+        threshold=effective,
+        neighbors=ctx.config.similar_groups.neighbors,
+    )
+
+
+@router.post("/similar-groups/dismiss")
+def dismiss_similar_group(body: ImageIdsRequest, request: Request) -> dict[str, int]:
+    """Marca un grupo como «no son iguales» para que no vuelva a proponerse."""
+    pairs = context(request).repository.dismiss_similar_group(body.image_ids)
+    return {"dismissed_pairs": pairs}
+
+
+@router.post("/similar-groups/reset-dismissed")
+def reset_dismissed_similar(request: Request) -> dict[str, bool]:
+    context(request).repository.clear_dismissed_similar()
+    return {"ok": True}
+
+
+@router.post("/delete")
+def delete_images(body: ImageIdsRequest, request: Request) -> dict[str, Any]:
+    """Envía a la Papelera de reciclaje las imágenes seleccionadas y limpia sus índices."""
+    ctx = context(request)
+    if ctx.jobs.is_busy:
+        raise HTTPException(409, "Espera a que termine la tarea en curso.")
+    return delete_images_safely(
+        ctx.repository,
+        ctx.vectors,
+        ctx.face_vectors,
+        ctx.config.thumbnails_dir,
+        ctx.config.face_crops_dir,
+        body.image_ids,
+        trash_fn=ctx.trash_file,
+        companion_extensions=ctx.config.organization.companion_extensions,
+    )
 
 
 @router.get("/{image_id}")

@@ -24,10 +24,12 @@ from pathlib import Path
 from string import Formatter
 from typing import Any
 
+from app.core.companions import companion_target_path, find_companions
 from app.core.config import OrganizationConfig
 from app.core.hashing import sha256_file
 from app.database.models import (
     OP_DONE,
+    OP_FAILED,
     OP_PLANNED,
     OP_UNDONE,
     PLAN_DRAFT,
@@ -91,7 +93,7 @@ def validate_template(template: str) -> str:
     return normalized
 
 
-def move_file(source: Path, target: Path, expected_sha256: str) -> None:
+def move_file(source: Path, target: Path, expected_sha256: str | None = None) -> None:
     """Mueve un archivo sin sobrescribir nunca el destino."""
     target.parent.mkdir(parents=True, exist_ok=True)
     if os.path.lexists(target):
@@ -100,10 +102,11 @@ def move_file(source: Path, target: Path, expected_sha256: str) -> None:
         os.rename(source, target)
         return
 
+    digest = expected_sha256 or sha256_file(source)
     temporary = target.with_name(f"{target.name}.moviendo")
     try:
         shutil.copy2(source, temporary)
-        if sha256_file(temporary) != expected_sha256:
+        if sha256_file(temporary) != digest:
             raise OSError(f"La copia de {source.name} no coincide con el original.")
         os.rename(temporary, target)
     finally:
@@ -260,26 +263,31 @@ class OrganizationService:
             operation for operation in self._repository.plan_operations(plan_id)
             if operation.included and operation.status == OP_PLANNED
         ]
-        moved = failed = 0
+        moved = failed = companions_moved = 0
         try:
             for index, operation in enumerate(operations):
                 if cancel.is_set():
                     break
-                if self._apply(operation):
+                ok, comp_count = self._apply(operation)
+                if ok:
                     moved += 1
+                    companions_moved += comp_count
                 else:
                     failed += 1
                 if on_progress:
                     on_progress(index + 1, len(operations))
         finally:
             self._repository.set_plan_status(plan_id, PLAN_EXECUTED, executed=True)
-        return {"moved": moved, "failed": failed, "total": len(operations)}
+        summary = {"moved": moved, "failed": failed, "total": len(operations)}
+        if companions_moved:
+            summary["companions_moved"] = companions_moved
+        return summary
 
-    def _apply(self, operation: Operation) -> bool:
+    def _apply(self, operation: Operation) -> tuple[bool, int]:
         image = self._repository.get_image(operation.image_id)
         if image is None or image.path != operation.source_path:
             self._repository.fail_operation(operation.id, "La imagen cambió de lugar.")
-            return False
+            return False, 0
         source = Path(operation.source_path)
         target = Path(operation.target_path)
         try:
@@ -290,9 +298,29 @@ class OrganizationService:
         except OSError as error:
             self._repository.fail_operation(operation.id, str(error))
             logger.warning("No se pudo mover %s: %s", source, error)
-            return False
+            return False, 0
         self._repository.finish_operation(operation, str(target), mtime, OP_DONE)
-        return True
+        companions_moved = self._move_companions(operation.id, source, target)
+        return True, companions_moved
+
+    def _move_companions(self, operation_id: int, source: Path, target: Path) -> int:
+        """Arrastra los archivos asociados (ej. .CR3, .xmp) junto con la imagen."""
+        moved = 0
+        for companion in find_companions(source, self._config.companion_extensions):
+            comp_target = companion_target_path(companion, source, target)
+            try:
+                move_file(companion, comp_target)
+            except OSError as error:
+                self._repository.record_companion_operation(
+                    operation_id, str(companion), str(comp_target), status=OP_FAILED, error=str(error)
+                )
+                logger.warning("No se pudo mover el acompañante %s: %s", companion, error)
+                continue
+            self._repository.record_companion_operation(
+                operation_id, str(companion), str(comp_target), status=OP_DONE
+            )
+            moved += 1
+        return moved
 
     def recover_interrupted(self) -> None:
         """Completa el registro de un plan que quedó a medias por un cierre inesperado.
@@ -330,12 +358,14 @@ class OrganizationService:
             operation for operation in self._repository.plan_operations(plan_id)
             if operation.status == OP_DONE
         ]
-        restored = failed = 0
+        restored = failed = companions_restored = 0
         for index, operation in enumerate(reversed(operations)):
             if cancel.is_set():
                 break
-            if self._revert(operation):
+            ok, comp_count = self._revert(operation)
+            if ok:
                 restored += 1
+                companions_restored += comp_count
             else:
                 failed += 1
             if on_progress:
@@ -343,15 +373,18 @@ class OrganizationService:
         if not cancel.is_set() and failed == 0:
             self._repository.set_plan_status(plan_id, PLAN_UNDONE)
         self._remove_empty_folders(Path(plan.destination), operations)
-        return {"restored": restored, "failed": failed, "total": len(operations)}
+        summary = {"restored": restored, "failed": failed, "total": len(operations)}
+        if companions_restored:
+            summary["companions_restored"] = companions_restored
+        return summary
 
-    def _revert(self, operation: Operation) -> bool:
+    def _revert(self, operation: Operation) -> tuple[bool, int]:
         image = self._repository.get_image(operation.image_id)
         source = Path(operation.target_path)
         target = Path(operation.source_path)
         if image is None or image.path != operation.target_path:
             self._repository.note_operation_error(operation.id, "La imagen cambió de lugar.")
-            return False
+            return False, 0
         try:
             # Un deshacer interrumpido pudo mover el archivo sin llegar a anotarlo.
             if source.exists() or not target.exists():
@@ -360,9 +393,28 @@ class OrganizationService:
         except OSError as error:
             self._repository.note_operation_error(operation.id, str(error))
             logger.warning("No se pudo restaurar %s: %s", target, error)
-            return False
+            return False, 0
         self._repository.finish_operation(operation, str(target), mtime, OP_UNDONE)
-        return True
+        companions_restored = self._revert_companions(operation.id)
+        return True, companions_restored
+
+    def _revert_companions(self, operation_id: int) -> int:
+        restored = 0
+        for comp in self._repository.companion_operations(operation_id):
+            if comp.status != OP_DONE:
+                continue
+            comp_source = Path(comp.target_path)
+            comp_target = Path(comp.source_path)
+            try:
+                if comp_source.exists() or not comp_target.exists():
+                    move_file(comp_source, comp_target)
+            except OSError as error:
+                self._repository.update_companion_operation(comp.id, OP_DONE, str(error))
+                logger.warning("No se pudo restaurar el acompañante %s: %s", comp_target, error)
+                continue
+            self._repository.update_companion_operation(comp.id, OP_UNDONE)
+            restored += 1
+        return restored
 
     @staticmethod
     def _remove_empty_folders(root: Path, operations: list[Operation]) -> None:

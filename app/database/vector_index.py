@@ -104,3 +104,10 @@ class VectorIndex:
             temporary.write_bytes(data.tobytes())
             temporary.replace(self._path)
             self._dirty = False
+
+    def clear(self) -> None:
+        """Vacía el índice en memoria y elimina el archivo en disco."""
+        with self._lock:
+            self._index = self._new_index()
+            self._dirty = False
+            self._path.unlink(missing_ok=True)

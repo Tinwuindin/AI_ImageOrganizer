@@ -95,3 +95,14 @@ def pick_folder() -> dict[str, str | None]:
         raise HTTPException(500, "No se pudo abrir el selector de carpetas.") from error
     selected = result.stdout.strip()
     return {"path": str(Path(selected)) if selected else None}
+
+
+@router.post("/system/reset")
+def reset_system(request: Request) -> dict[str, bool]:
+    """Reinicia la base de datos, índices y miniaturas sin tocar las fotos originales."""
+    ctx = context(request)
+    try:
+        ctx.reset()
+    except JobBusyError as error:
+        raise HTTPException(409, str(error)) from error
+    return {"ok": True}

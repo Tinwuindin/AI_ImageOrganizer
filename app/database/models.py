@@ -120,9 +120,56 @@ CREATE TABLE IF NOT EXISTS operations (
 );
 CREATE INDEX IF NOT EXISTS idx_operations_plan ON operations(plan_id, folder);
 
+CREATE TABLE IF NOT EXISTS companion_operations (
+    id           INTEGER PRIMARY KEY,
+    operation_id INTEGER NOT NULL REFERENCES operations(id) ON DELETE CASCADE,
+    source_path  TEXT NOT NULL,
+    target_path  TEXT NOT NULL,
+    sha256       TEXT NOT NULL DEFAULT '',
+    status       TEXT NOT NULL DEFAULT 'done',
+    error        TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_companion_ops_op ON companion_operations(operation_id);
+
 CREATE VIRTUAL TABLE IF NOT EXISTS image_search USING fts5(
     filename, category, subcategory, description, tags, ocr_text,
     tokenize = "unicode61 remove_diacritics 2"
+);
+
+CREATE TABLE IF NOT EXISTS people (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    name          TEXT NOT NULL DEFAULT '',
+    cover_face_id INTEGER,
+    hidden        INTEGER NOT NULL DEFAULT 0,
+    created_at    TEXT NOT NULL DEFAULT (datetime('now', 'localtime'))
+);
+
+CREATE TABLE IF NOT EXISTS faces (
+    id        INTEGER PRIMARY KEY AUTOINCREMENT,
+    image_id  INTEGER NOT NULL REFERENCES images(id) ON DELETE CASCADE,
+    person_id INTEGER REFERENCES people(id) ON DELETE SET NULL,
+    x1        REAL NOT NULL,
+    y1        REAL NOT NULL,
+    x2        REAL NOT NULL,
+    y2        REAL NOT NULL,
+    score     REAL NOT NULL,
+    confirmed INTEGER NOT NULL DEFAULT 0,
+    ignored   INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_faces_image ON faces(image_id);
+CREATE INDEX IF NOT EXISTS idx_faces_person ON faces(person_id);
+
+CREATE TABLE IF NOT EXISTS face_scans (
+    image_id   INTEGER PRIMARY KEY REFERENCES images(id) ON DELETE CASCADE,
+    model      TEXT NOT NULL,
+    face_count INTEGER NOT NULL DEFAULT 0,
+    scanned_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime'))
+);
+
+CREATE TABLE IF NOT EXISTS dismissed_similar_pairs (
+    image_a INTEGER NOT NULL REFERENCES images(id) ON DELETE CASCADE,
+    image_b INTEGER NOT NULL REFERENCES images(id) ON DELETE CASCADE,
+    PRIMARY KEY (image_a, image_b)
 );
 """
 
@@ -202,6 +249,17 @@ class Operation:
     status: str
     error: str | None
     executed_at: str | None
+
+
+@dataclass(frozen=True)
+class CompanionOperation:
+    id: int
+    operation_id: int
+    source_path: str
+    target_path: str
+    sha256: str
+    status: str
+    error: str | None
 
 
 @dataclass(frozen=True)

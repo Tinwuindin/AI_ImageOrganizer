@@ -32,6 +32,7 @@ export function thumbnailUrl(image) {
 
 export const thumbnailById = (id) => `/api/images/${id}/thumbnail`;
 export const previewUrl = (id) => `/api/images/${id}/preview`;
+export const faceCropUrl = (faceId) => `/api/people/faces/${faceId}/crop`;
 
 export async function pickFolder() {
   const { path } = await api('/api/system/pick-folder', { method: 'POST' });

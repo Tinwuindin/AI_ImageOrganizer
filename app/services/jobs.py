@@ -128,6 +128,20 @@ class JobRunner:
         if thread is not None:
             thread.join(timeout)
 
+    def reset(self) -> None:
+        """Limpia el estado de la última tarea cuando no hay nada en curso."""
+        with self._lock:
+            if self._state in (STATE_RUNNING, STATE_CANCELLING):
+                raise JobBusyError("Ya hay una tarea en curso.")
+            self._context = None
+            self._kind = None
+            self._state = STATE_IDLE
+            self._stage = None
+            self._done = self._total = 0
+            self._started_at = self._stage_started_at = self._finished_at = None
+            self._error = None
+            self._summary = {}
+
     def begin_stage(self, name: str, total: int) -> None:
         with self._lock:
             self._stage = name

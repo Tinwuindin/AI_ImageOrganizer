@@ -11,7 +11,7 @@ from fastapi import FastAPI, Request, Response
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 
-from app.api import categories, images, organizer, pipeline, search
+from app.api import categories, images, organizer, people, pipeline, search
 from app.context import AppContext, build_context
 from app.core.config import PROJECT_ROOT, AppConfig, load_config
 
@@ -48,6 +48,7 @@ def create_app(config: AppConfig | None = None, app_context: AppContext | None =
         context.jobs.wait(timeout=60)
         context.classifier.unload()
         context.vectors.save()
+        context.face_vectors.save()
 
     app = FastAPI(title="Organizador de imágenes", lifespan=lifespan)
     app.state.context = context
@@ -59,12 +60,16 @@ def create_app(config: AppConfig | None = None, app_context: AppContext | None =
     ) -> Response:
         if not _is_local_request(request):
             return JSONResponse({"detail": "Solo se admiten peticiones locales."}, status_code=403)
-        return await call_next(request)
+        response = await call_next(request)
+        if not request.url.path.startswith("/api/"):
+            response.headers.setdefault("Cache-Control", "no-cache")
+        return response
 
     app.include_router(images.router)
     app.include_router(search.router)
     app.include_router(categories.router)
     app.include_router(organizer.router)
+    app.include_router(people.router)
     app.include_router(pipeline.router)
     app.mount("/", StaticFiles(directory=PROJECT_ROOT / "frontend", html=True), name="frontend")
     return app

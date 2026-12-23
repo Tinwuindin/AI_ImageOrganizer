@@ -32,6 +32,7 @@ from app.database.models import (
     STATUS_SCANNED,
     Category,
     Classification,
+    CompanionOperation,
     ImageFilters,
     ImageRecord,
     NewOperation,
@@ -146,6 +147,37 @@ class Repository:
                 [(name, text, index) for index, (name, text) in enumerate(DEFAULT_CATEGORIES)],
             )
 
+    def reset_all(self) -> None:
+        """Elimina todo el contenido indexado y restaura las categorías iniciales."""
+        with self.transaction() as connection:
+            for table in (
+                "companion_operations",
+                "operations",
+                "organization_plans",
+                "duplicate_groups",
+                "dismissed_similar_pairs",
+                "faces",
+                "face_scans",
+                "people",
+                "classifications",
+                "image_embeddings",
+                "image_search",
+                "images",
+                "categories",
+            ):
+                connection.execute(f"DELETE FROM {table}")
+            has_sequence = connection.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'sqlite_sequence'"
+            ).fetchone()
+            if has_sequence:
+                connection.execute("DELETE FROM sqlite_sequence")
+        self._seed_categories()
+        try:
+            self.connection.execute("VACUUM")
+            self.connection.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        except sqlite3.OperationalError:
+            pass
+
     # ------------------------------------------------------------------
     # Imágenes
     # ------------------------------------------------------------------
@@ -197,6 +229,8 @@ class Repository:
         with self.transaction() as connection:
             connection.execute("DELETE FROM classifications WHERE image_id = ?", (image_id,))
             connection.execute("DELETE FROM image_embeddings WHERE image_id = ?", (image_id,))
+            connection.execute("DELETE FROM faces WHERE image_id = ?", (image_id,))
+            connection.execute("DELETE FROM face_scans WHERE image_id = ?", (image_id,))
             connection.execute(
                 """
                 UPDATE images
@@ -720,6 +754,12 @@ class Repository:
                 (image_id, image_id, previous),
             )
             connection.execute(
+                "UPDATE faces SET image_id = ? WHERE image_id = ?", (image_id, previous)
+            )
+            connection.execute(
+                "UPDATE face_scans SET image_id = ? WHERE image_id = ?", (image_id, previous)
+            )
+            connection.execute(
                 "UPDATE images SET status = ?, cluster_id = NULL WHERE id = ?",
                 (STATUS_DUPLICATE, previous),
             )
@@ -922,3 +962,622 @@ class Repository:
             connection.execute(
                 "UPDATE operations SET error = ? WHERE id = ?", (error, operation_id)
             )
+
+    def record_companion_operation(
+        self,
+        operation_id: int,
+        source_path: str,
+        target_path: str,
+        sha256: str = "",
+        status: str = OP_DONE,
+        error: str | None = None,
+    ) -> int:
+        with self.transaction() as connection:
+            cursor = connection.execute(
+                """
+                INSERT INTO companion_operations
+                    (operation_id, source_path, target_path, sha256, status, error)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (operation_id, source_path, target_path, sha256, status, error),
+            )
+            return int(cursor.lastrowid)
+
+    def companion_operations(self, operation_id: int) -> list[CompanionOperation]:
+        rows = self.connection.execute(
+            "SELECT * FROM companion_operations WHERE operation_id = ? ORDER BY id",
+            (operation_id,),
+        )
+        return [CompanionOperation(**dict(row)) for row in rows]
+
+    def update_companion_operation(
+        self, companion_id: int, status: str, error: str | None = None
+    ) -> None:
+        with self.transaction() as connection:
+            connection.execute(
+                "UPDATE companion_operations SET status = ?, error = ? WHERE id = ?",
+                (status, error, companion_id),
+            )
+
+    def has_other_image_with_stem(
+        self, directory: Path, stem: str, exclude_image_id: int
+    ) -> bool:
+        """Indica si otra imagen activa en la misma carpeta comparte el nombre base."""
+        prefix = str(directory).rstrip("\\/")
+        active = _placeholders(len(ACTIVE_STATUSES))
+        rows = self.connection.execute(
+            f"""
+            SELECT path FROM images
+            WHERE id != ? AND status IN ({active})
+            """,
+            (exclude_image_id, *ACTIVE_STATUSES),
+        )
+        dir_key = Path(prefix)
+        target_stem = stem.casefold()
+        for row in rows:
+            candidate = Path(row["path"])
+            if candidate.parent == dir_key and candidate.stem.casefold() == target_stem:
+                return True
+        return False
+
+    # ------------------------------------------------------------------
+    # Personas y rostros
+    # ------------------------------------------------------------------
+
+    def ids_pending_face_scan(self) -> list[int]:
+        rows = self.connection.execute(
+            f"""
+            SELECT id FROM images
+            WHERE status IN ({_placeholders(len(ACTIVE_STATUSES))})
+              AND id NOT IN (SELECT image_id FROM face_scans)
+            ORDER BY id
+            """,
+            ACTIVE_STATUSES,
+        )
+        return [row["id"] for row in rows]
+
+    def face_ids(self) -> list[int]:
+        rows = self.connection.execute("SELECT id FROM faces")
+        return [row["id"] for row in rows]
+
+    def reset_faces_by_ids(self, ids: Sequence[int]) -> None:
+        """Borra rostros sin vector y marca sus imágenes para reescaneo."""
+        with self.transaction() as connection:
+            image_ids: set[int] = set()
+            for chunk in _chunks(list(ids)):
+                rows = connection.execute(
+                    f"SELECT DISTINCT image_id FROM faces WHERE id IN ({_placeholders(len(chunk))})",
+                    chunk,
+                )
+                image_ids.update(row["image_id"] for row in rows)
+                connection.execute(
+                    f"DELETE FROM faces WHERE id IN ({_placeholders(len(chunk))})",
+                    chunk,
+                )
+            for chunk in _chunks(sorted(image_ids)):
+                connection.execute(
+                    f"DELETE FROM face_scans WHERE image_id IN ({_placeholders(len(chunk))})",
+                    chunk,
+                )
+            self._cleanup_empty_people(connection)
+
+    def save_detected_faces(
+        self,
+        image_id: int,
+        model: str,
+        detections: Sequence[tuple[tuple[float, float, float, float], float]],
+    ) -> list[int]:
+        saved: list[int] = []
+        with self.transaction() as connection:
+            connection.execute("DELETE FROM faces WHERE image_id = ?", (image_id,))
+            for (x1, y1, x2, y2), score in detections:
+                cursor = connection.execute(
+                    """
+                    INSERT INTO faces (image_id, x1, y1, x2, y2, score)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    """,
+                    (image_id, x1, y1, x2, y2, score),
+                )
+                saved.append(int(cursor.lastrowid))
+            connection.execute(
+                """
+                INSERT OR REPLACE INTO face_scans (image_id, model, face_count)
+                VALUES (?, ?, ?)
+                """,
+                (image_id, model, len(saved)),
+            )
+        return saved
+
+    def mark_face_scan(self, image_id: int, model: str, face_count: int) -> None:
+        with self.transaction() as connection:
+            connection.execute(
+                """
+                INSERT OR REPLACE INTO face_scans (image_id, model, face_count)
+                VALUES (?, ?, ?)
+                """,
+                (image_id, model, face_count),
+            )
+
+    def unassigned_faces(self) -> list[dict[str, Any]]:
+        rows = self.connection.execute(
+            f"""
+            SELECT f.*
+            FROM faces f JOIN images i ON i.id = f.image_id
+            WHERE f.person_id IS NULL
+              AND f.ignored = 0
+              AND i.status IN ({_placeholders(len(ACTIVE_STATUSES))})
+            ORDER BY f.id
+            """,
+            ACTIVE_STATUSES,
+        )
+        return [dict(row) for row in rows]
+
+    def assigned_face_ids_by_person(self) -> dict[int, list[int]]:
+        rows = self.connection.execute(
+            f"""
+            SELECT f.person_id, f.id
+            FROM faces f JOIN images i ON i.id = f.image_id
+            WHERE f.person_id IS NOT NULL
+              AND f.ignored = 0
+              AND i.status IN ({_placeholders(len(ACTIVE_STATUSES))})
+            ORDER BY f.person_id, f.id
+            """,
+            ACTIVE_STATUSES,
+        )
+        grouped: dict[int, list[int]] = {}
+        for row in rows:
+            grouped.setdefault(int(row["person_id"]), []).append(int(row["id"]))
+        return grouped
+
+    def assign_faces_bulk(
+        self, assignments: Sequence[tuple[int, int]], confirmed: bool = False
+    ) -> None:
+        with self.transaction() as connection:
+            connection.executemany(
+                "UPDATE faces SET person_id = ?, confirmed = CASE WHEN ? THEN 1 ELSE confirmed END "
+                "WHERE id = ?",
+                [(person_id, int(confirmed), face_id) for face_id, person_id in assignments],
+            )
+
+    def create_person_for_faces(
+        self,
+        face_ids: Sequence[int],
+        name: str = "",
+        cover_face_id: int | None = None,
+        confirmed: bool = False,
+    ) -> int:
+        cover = cover_face_id if cover_face_id is not None else (face_ids[0] if face_ids else None)
+        with self.transaction() as connection:
+            cursor = connection.execute(
+                "INSERT INTO people (name, cover_face_id) VALUES (?, ?)",
+                (name.strip(), cover),
+            )
+            person_id = int(cursor.lastrowid)
+            if face_ids:
+                connection.executemany(
+                    "UPDATE faces SET person_id = ?, ignored = 0, "
+                    "confirmed = CASE WHEN ? THEN 1 ELSE confirmed END WHERE id = ?",
+                    [(person_id, int(confirmed), face_id) for face_id in face_ids],
+                )
+            return person_id
+
+    def unassign_unnamed_unconfirmed_faces(self) -> None:
+        with self.transaction() as connection:
+            connection.execute(
+                """
+                UPDATE faces
+                SET person_id = NULL
+                WHERE confirmed = 0
+                  AND ignored = 0
+                  AND person_id IN (
+                      SELECT id FROM people WHERE TRIM(name) = '' AND hidden = 0
+                  )
+                """
+            )
+            self._cleanup_empty_people(connection)
+
+    def cleanup_empty_people(self) -> None:
+        with self.transaction() as connection:
+            self._cleanup_empty_people(connection)
+
+    def _cleanup_empty_people(self, connection: sqlite3.Connection) -> None:
+        """Elimina personas sin rostros activos y repara portadas huérfanas."""
+        active = _placeholders(len(ACTIVE_STATUSES))
+        connection.execute(
+            f"""
+            DELETE FROM people
+            WHERE id NOT IN (
+                SELECT DISTINCT f.person_id
+                FROM faces f JOIN images i ON i.id = f.image_id
+                WHERE f.person_id IS NOT NULL
+                  AND f.ignored = 0
+                  AND i.status IN ({active})
+            )
+            """,
+            ACTIVE_STATUSES,
+        )
+        broken = connection.execute(
+            f"""
+            SELECT p.id
+            FROM people p
+            WHERE p.cover_face_id IS NULL
+               OR p.cover_face_id NOT IN (
+                   SELECT f.id FROM faces f JOIN images i ON i.id = f.image_id
+                   WHERE f.person_id = p.id
+                     AND f.ignored = 0
+                     AND i.status IN ({active})
+               )
+            """,
+            ACTIVE_STATUSES,
+        ).fetchall()
+        for row in broken:
+            best = connection.execute(
+                f"""
+                SELECT f.id
+                FROM faces f JOIN images i ON i.id = f.image_id
+                WHERE f.person_id = ?
+                  AND f.ignored = 0
+                  AND i.status IN ({active})
+                ORDER BY f.score DESC, (f.x2 - f.x1) * (f.y2 - f.y1) DESC, f.id ASC
+                LIMIT 1
+                """,
+                (row["id"], *ACTIVE_STATUSES),
+            ).fetchone()
+            if best is not None:
+                connection.execute(
+                    "UPDATE people SET cover_face_id = ? WHERE id = ?",
+                    (best["id"], row["id"]),
+                )
+
+    def face_stats(self) -> dict[str, int]:
+        active = _placeholders(len(ACTIVE_STATUSES))
+        scanned = self.connection.execute(
+            f"""
+            SELECT COUNT(*) FROM face_scans fs
+            JOIN images i ON i.id = fs.image_id
+            WHERE i.status IN ({active})
+            """,
+            ACTIVE_STATUSES,
+        ).fetchone()[0]
+        library = self.connection.execute(
+            f"SELECT COUNT(*) FROM images WHERE status IN ({active})",
+            ACTIVE_STATUSES,
+        ).fetchone()[0]
+        total_faces = self.connection.execute(
+            f"""
+            SELECT COUNT(*) FROM faces f
+            JOIN images i ON i.id = f.image_id
+            WHERE f.ignored = 0 AND i.status IN ({active})
+            """,
+            ACTIVE_STATUSES,
+        ).fetchone()[0]
+        people_count = self.connection.execute(
+            "SELECT COUNT(*) FROM people WHERE hidden = 0"
+        ).fetchone()[0]
+        named_count = self.connection.execute(
+            "SELECT COUNT(*) FROM people WHERE hidden = 0 AND TRIM(name) != ''"
+        ).fetchone()[0]
+        hidden_count = self.connection.execute(
+            "SELECT COUNT(*) FROM people WHERE hidden = 1"
+        ).fetchone()[0]
+        return {
+            "scanned_images": int(scanned),
+            "pending_images": max(0, int(library) - int(scanned)),
+            "total_faces": int(total_faces),
+            "people_count": int(people_count),
+            "named_people_count": int(named_count),
+            "hidden_people_count": int(hidden_count),
+        }
+
+    def list_people(
+        self,
+        include_hidden: bool = False,
+        min_photos: int = 1,
+        query: str | None = None,
+    ) -> list[dict[str, Any]]:
+        active = _placeholders(len(ACTIVE_STATUSES))
+        conditions: list[str] = []
+        parameters: list[Any] = list(ACTIVE_STATUSES)
+        if not include_hidden:
+            conditions.append("p.hidden = 0")
+        if query and query.strip():
+            conditions.append("p.name LIKE ? COLLATE NOCASE")
+            parameters.append(f"%{query.strip()}%")
+        where = f"WHERE {' AND '.join(conditions)}" if conditions else ""
+        rows = self.connection.execute(
+            f"""
+            SELECT p.id, p.name, p.cover_face_id, p.hidden, p.created_at,
+                   COUNT(DISTINCT f.image_id) AS photo_count,
+                   COUNT(f.id) AS face_count
+            FROM people p
+            JOIN faces f ON f.person_id = p.id AND f.ignored = 0
+            JOIN images i ON i.id = f.image_id AND i.status IN ({active})
+            {where}
+            GROUP BY p.id
+            HAVING COUNT(DISTINCT f.image_id) >= ?
+            ORDER BY
+                CASE WHEN TRIM(p.name) != '' THEN 0 ELSE 1 END,
+                photo_count DESC,
+                p.name COLLATE NOCASE ASC,
+                p.id ASC
+            """,
+            (*parameters, min_photos),
+        )
+        return [{**dict(row), "hidden": bool(row["hidden"])} for row in rows]
+
+    def get_person(self, person_id: int) -> dict[str, Any] | None:
+        active = _placeholders(len(ACTIVE_STATUSES))
+        row = self.connection.execute(
+            f"""
+            SELECT p.id, p.name, p.cover_face_id, p.hidden, p.created_at,
+                   COUNT(DISTINCT i.id) AS photo_count,
+                   COUNT(i.id) AS face_count
+            FROM people p
+            LEFT JOIN faces f ON f.person_id = p.id AND f.ignored = 0
+            LEFT JOIN images i ON i.id = f.image_id AND i.status IN ({active})
+            WHERE p.id = ?
+            GROUP BY p.id
+            """,
+            (*ACTIVE_STATUSES, person_id),
+        ).fetchone()
+        if row is None:
+            return None
+        return {**dict(row), "hidden": bool(row["hidden"])}
+
+    def list_person_photos(
+        self,
+        person_id: int,
+        limit: int,
+        offset: int,
+        sort: str = "date_desc",
+    ) -> tuple[list[dict[str, Any]], int]:
+        active = _placeholders(len(ACTIVE_STATUSES))
+        order = _SORT_COLUMNS.get(sort, _SORT_COLUMNS["date_desc"])
+        base = f"""
+            FROM images i
+            LEFT JOIN classifications c ON c.image_id = i.id
+            WHERE i.status IN ({active})
+              AND EXISTS (
+                  SELECT 1 FROM faces f
+                  WHERE f.image_id = i.id AND f.person_id = ? AND f.ignored = 0
+              )
+        """
+        parameters: list[Any] = [*ACTIVE_STATUSES, person_id]
+        total = self.connection.execute(f"SELECT COUNT(*) {base}", parameters).fetchone()[0]
+        rows = self.connection.execute(
+            f"SELECT {_LIBRARY_COLUMNS} {base} ORDER BY {order} LIMIT ? OFFSET ?",
+            (*parameters, limit, offset),
+        )
+        return [_library_item(row) for row in rows], int(total)
+
+    def list_person_faces(
+        self, person_id: int, limit: int, offset: int
+    ) -> tuple[list[dict[str, Any]], int]:
+        active = _placeholders(len(ACTIVE_STATUSES))
+        base = f"""
+            FROM faces f
+            JOIN images i ON i.id = f.image_id
+            JOIN people p ON p.id = f.person_id
+            WHERE f.person_id = ?
+              AND f.ignored = 0
+              AND i.status IN ({active})
+        """
+        parameters: list[Any] = [person_id, *ACTIVE_STATUSES]
+        total = self.connection.execute(f"SELECT COUNT(*) {base}", parameters).fetchone()[0]
+        rows = self.connection.execute(
+            f"""
+            SELECT f.id, f.image_id, f.person_id, f.x1, f.y1, f.x2, f.y2,
+                   f.score, f.confirmed, i.filename, i.date_taken,
+                   (p.cover_face_id = f.id) AS is_cover
+            {base}
+            ORDER BY f.score DESC, f.id DESC
+            LIMIT ? OFFSET ?
+            """,
+            (*parameters, limit, offset),
+        )
+        items = [
+            {**dict(row), "confirmed": bool(row["confirmed"]), "is_cover": bool(row["is_cover"])}
+            for row in rows
+        ]
+        return items, int(total)
+
+    def get_face(self, face_id: int) -> dict[str, Any] | None:
+        row = self.connection.execute("SELECT * FROM faces WHERE id = ?", (face_id,)).fetchone()
+        if row is None:
+            return None
+        return {**dict(row), "confirmed": bool(row["confirmed"]), "ignored": bool(row["ignored"])}
+
+    def image_faces(self, image_id: int) -> list[dict[str, Any]]:
+        rows = self.connection.execute(
+            """
+            SELECT f.id, f.image_id, f.person_id, f.x1, f.y1, f.x2, f.y2,
+                   f.score, f.confirmed,
+                   p.name AS person_name, p.cover_face_id, p.hidden AS person_hidden
+            FROM faces f
+            LEFT JOIN people p ON p.id = f.person_id
+            WHERE f.image_id = ? AND f.ignored = 0
+            ORDER BY f.x1 ASC, f.id ASC
+            """,
+            (image_id,),
+        )
+        return [
+            {
+                **dict(row),
+                "confirmed": bool(row["confirmed"]),
+                "person_hidden": bool(row["person_hidden"]) if row["person_hidden"] is not None else False,
+            }
+            for row in rows
+        ]
+
+    def update_person(
+        self,
+        person_id: int,
+        *,
+        name: str | None = None,
+        hidden: bool | None = None,
+        cover_face_id: int | None = None,
+    ) -> dict[str, Any] | None:
+        with self.transaction() as connection:
+            existing = connection.execute(
+                "SELECT id FROM people WHERE id = ?", (person_id,)
+            ).fetchone()
+            if existing is None:
+                return None
+            if name is not None:
+                connection.execute(
+                    "UPDATE people SET name = ? WHERE id = ?", (name.strip(), person_id)
+                )
+            if hidden is not None:
+                connection.execute(
+                    "UPDATE people SET hidden = ? WHERE id = ?", (int(hidden), person_id)
+                )
+            if cover_face_id is not None:
+                valid = connection.execute(
+                    "SELECT 1 FROM faces WHERE id = ? AND person_id = ? AND ignored = 0",
+                    (cover_face_id, person_id),
+                ).fetchone()
+                if valid is None:
+                    raise ValueError("El rostro no pertenece a esta persona.")
+                connection.execute(
+                    "UPDATE people SET cover_face_id = ? WHERE id = ?",
+                    (cover_face_id, person_id),
+                )
+        return self.get_person(person_id)
+
+    def merge_people(self, source_person_id: int, target_person_id: int) -> dict[str, Any] | None:
+        if source_person_id == target_person_id:
+            return self.get_person(target_person_id)
+        with self.transaction() as connection:
+            source = connection.execute(
+                "SELECT id, name, cover_face_id FROM people WHERE id = ?", (source_person_id,)
+            ).fetchone()
+            target = connection.execute(
+                "SELECT id, name, cover_face_id FROM people WHERE id = ?", (target_person_id,)
+            ).fetchone()
+            if source is None or target is None:
+                return None
+            connection.execute(
+                "UPDATE faces SET person_id = ?, confirmed = 1 WHERE person_id = ?",
+                (target_person_id, source_person_id),
+            )
+            new_name = target["name"] if target["name"].strip() else source["name"]
+            new_cover = target["cover_face_id"] or source["cover_face_id"]
+            connection.execute(
+                "UPDATE people SET name = ?, cover_face_id = ?, hidden = 0 WHERE id = ?",
+                (new_name, new_cover, target_person_id),
+            )
+            connection.execute("DELETE FROM people WHERE id = ?", (source_person_id,))
+            self._cleanup_empty_people(connection)
+        return self.get_person(target_person_id)
+
+    def reassign_face(
+        self,
+        face_id: int,
+        *,
+        person_id: int | None = None,
+        create_new: bool = False,
+        new_name: str = "",
+        ignored: bool | None = None,
+    ) -> dict[str, Any] | None:
+        with self.transaction() as connection:
+            face = connection.execute(
+                "SELECT id, person_id FROM faces WHERE id = ?", (face_id,)
+            ).fetchone()
+            if face is None:
+                return None
+            if ignored is True:
+                connection.execute(
+                    "UPDATE faces SET ignored = 1, person_id = NULL, confirmed = 1 WHERE id = ?",
+                    (face_id,),
+                )
+            elif create_new:
+                cursor = connection.execute(
+                    "INSERT INTO people (name, cover_face_id) VALUES (?, ?)",
+                    (new_name.strip(), face_id),
+                )
+                created_id = int(cursor.lastrowid)
+                connection.execute(
+                    "UPDATE faces SET person_id = ?, ignored = 0, confirmed = 1 WHERE id = ?",
+                    (created_id, face_id),
+                )
+            elif person_id is not None:
+                target = connection.execute(
+                    "SELECT id FROM people WHERE id = ?", (person_id,)
+                ).fetchone()
+                if target is None:
+                    raise ValueError("La persona de destino no existe.")
+                connection.execute(
+                    "UPDATE faces SET person_id = ?, ignored = 0, confirmed = 1 WHERE id = ?",
+                    (person_id, face_id),
+                )
+            elif ignored is False:
+                connection.execute(
+                    "UPDATE faces SET ignored = 0 WHERE id = ?", (face_id,)
+                )
+            self._cleanup_empty_people(connection)
+        return self.get_face(face_id)
+
+    # ------------------------------------------------------------------
+    # Imágenes visualmente similares y eliminación
+    # ------------------------------------------------------------------
+
+    def dismissed_similar_pairs(self) -> set[tuple[int, int]]:
+        rows = self.connection.execute(
+            "SELECT image_a, image_b FROM dismissed_similar_pairs"
+        )
+        return {(int(row["image_a"]), int(row["image_b"])) for row in rows}
+
+    def dismiss_similar_group(self, image_ids: Sequence[int]) -> int:
+        unique = sorted({int(identifier) for identifier in image_ids})
+        pairs = [
+            (unique[i], unique[j])
+            for i in range(len(unique))
+            for j in range(i + 1, len(unique))
+        ]
+        if not pairs:
+            return 0
+        with self.transaction() as connection:
+            connection.executemany(
+                "INSERT OR IGNORE INTO dismissed_similar_pairs (image_a, image_b) VALUES (?, ?)",
+                pairs,
+            )
+        return len(pairs)
+
+    def clear_dismissed_similar(self) -> None:
+        with self.transaction() as connection:
+            connection.execute("DELETE FROM dismissed_similar_pairs")
+
+    def delete_image_record(self, image_id: int) -> tuple[list[int], str | None]:
+        """Elimina una imagen y sus dependencias de la base de datos.
+
+        Devuelve ``(face_ids_eliminados, sha256_huerfano_o_None)``.
+        """
+        with self.transaction() as connection:
+            row = connection.execute(
+                "SELECT sha256 FROM images WHERE id = ?", (image_id,)
+            ).fetchone()
+            if row is None:
+                return [], None
+            sha256 = str(row["sha256"])
+            face_ids = [
+                int(face["id"])
+                for face in connection.execute(
+                    "SELECT id FROM faces WHERE image_id = ?", (image_id,)
+                )
+            ]
+            connection.execute("DELETE FROM operations WHERE image_id = ?", (image_id,))
+            connection.execute("DELETE FROM image_search WHERE rowid = ?", (image_id,))
+            connection.execute("DELETE FROM images WHERE id = ?", (image_id,))
+            remaining = connection.execute(
+                "SELECT COUNT(*) FROM images WHERE sha256 = ?", (sha256,)
+            ).fetchone()[0]
+            if remaining <= 1:
+                connection.execute("DELETE FROM duplicate_groups WHERE sha256 = ?", (sha256,))
+                if remaining == 1:
+                    connection.execute(
+                        f"UPDATE images SET status = {_DERIVED_STATUS} "
+                        f"WHERE sha256 = ? AND status = '{STATUS_DUPLICATE}'",
+                        (sha256,),
+                    )
+            self._cleanup_empty_people(connection)
+            return face_ids, (sha256 if remaining == 0 and sha256 else None)

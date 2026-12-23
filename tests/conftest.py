@@ -13,10 +13,13 @@ from PIL import Image
 
 from app.context import AppContext, build_context
 from app.core.config import AppConfig, ClusteringConfig, load_config
+from app.core.thumbnails import encode_jpeg
 from app.database.models import Category
+from app.models.face_model import DetectedFace
 from app.models.gemma_classifier import GemmaError, ImageAnalysis
 
 DIMENSION = 16
+FACE_DIMENSION = 8
 
 
 def make_image(
@@ -125,6 +128,41 @@ class FakeClassifier:
         return ImageAnalysis(label[0], label[1], label[2], ("color",), "", 0.9)
 
 
+class FakeFaceAnalyzer:
+    """Detector facial simulado configurable por nombre de archivo."""
+
+    model_name = "fake-buffalo_l"
+
+    def __init__(self) -> None:
+        self.analyzed: list[Path] = []
+        self.loaded = False
+        self.faces_by_name: dict[str, list[DetectedFace]] = {}
+
+    def load(self) -> None:
+        self.loaded = True
+
+    def unload(self) -> None:
+        self.loaded = False
+
+    def analyze(self, image_path: Path) -> list[DetectedFace]:
+        self.analyzed.append(image_path)
+        return list(self.faces_by_name.get(image_path.name, []))
+
+
+def make_face_detection(
+    vector: Sequence[float],
+    *,
+    bbox: tuple[float, float, float, float] = (0.2, 0.2, 0.6, 0.6),
+    score: float = 0.95,
+    color: tuple[int, int, int] = (200, 160, 140),
+) -> DetectedFace:
+    arr = np.zeros(FACE_DIMENSION, dtype=np.float32)
+    arr[: len(vector)] = vector
+    arr /= max(float(np.linalg.norm(arr)), 1e-12)
+    crop = encode_jpeg(Image.new("RGB", (32, 32), color))
+    return DetectedFace(bbox=bbox, score=score, embedding=arr, crop_jpeg=crop)
+
+
 @pytest.fixture
 def config(tmp_path: Path) -> AppConfig:
     base = load_config()
@@ -133,10 +171,16 @@ def config(tmp_path: Path) -> AppConfig:
         root=tmp_path,
         paths=replace(base.paths, data_dir=tmp_path / "data"),
         embedding=replace(base.embedding, dimension=DIMENSION, checkpoint_every=4),
+        faces=replace(base.faces, dimension=FACE_DIMENSION, checkpoint_every=4),
         clustering=ClusteringConfig(
             pca_components=3, min_cluster_size=4, min_samples=2, selection_method="eom"
         ),
     )
+
+
+@pytest.fixture
+def fake_face_analyzer() -> FakeFaceAnalyzer:
+    return FakeFaceAnalyzer()
 
 
 @pytest.fixture
@@ -148,6 +192,14 @@ def fakes() -> tuple[FakeImageEncoder, FakeQueryEncoder, FakeClassifier]:
 def context(
     config: AppConfig,
     fakes: tuple[FakeImageEncoder, FakeQueryEncoder, FakeClassifier],
+    fake_face_analyzer: FakeFaceAnalyzer,
 ) -> AppContext:
     image_encoder, query_encoder, classifier = fakes
-    return build_context(config, image_encoder, query_encoder, classifier)
+    return build_context(
+        config,
+        image_encoder,
+        query_encoder,
+        classifier,
+        fake_face_analyzer,
+        trash_file=lambda path: path.unlink(missing_ok=True),
+    )

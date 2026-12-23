@@ -9,9 +9,9 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app.context import AppContext
-from app.database.models import OP_DONE
+from app.database.models import DEFAULT_CATEGORIES, OP_DONE
 from app.main import create_app
-from tests.conftest import make_image
+from tests.conftest import FakeFaceAnalyzer, make_face_detection, make_image
 
 BASE_URL = "http://127.0.0.1:8765"
 
@@ -349,6 +349,58 @@ def test_copies_cannot_change_while_a_job_runs(
     context.jobs.start("prueba", lambda job: release.wait(5) and None)
 
     response = client.post("/api/images/duplicates/1/keep", json={"image_id": 1})
+
+    release.set()
+    context.jobs.wait(5)
+    assert response.status_code == 409
+
+
+def test_reset_clears_all_organizer_data_without_touching_originals(
+    client: TestClient,
+    library: Path,
+    context: AppContext,
+    fake_face_analyzer: FakeFaceAnalyzer,
+    tmp_path: Path,
+) -> None:
+    fake_face_analyzer.faces_by_name["rojo_0.png"] = [make_face_detection((1.0, 0.0, 0.0))]
+    assert client.post("/api/people/scan").status_code == 202
+    assert wait_for_job(client)["state"] == "completed"
+    client.post("/api/categories", json={"name": "Temporal", "description": "Prueba"})
+    client.post("/api/organizer/plans", json={"destination": str(tmp_path / "destino")})
+
+    original_files = sorted(library.glob("*.png"))
+    assert len(original_files) == 12
+    assert context.config.thumbnails_dir.exists()
+    assert context.config.face_crops_dir.exists()
+    assert len(context.vectors) == 12
+    assert len(context.face_vectors) == 1
+
+    response = client.post("/api/system/reset")
+
+    assert response.status_code == 200
+    assert response.json() == {"ok": True}
+    assert client.get("/api/images").json()["total"] == 0
+    assert client.get("/api/people").json()["total"] == 0
+    assert client.get("/api/organizer/plans").json()["plans"] == []
+    assert client.get("/api/pipeline/status").json()["state"] == "idle"
+    assert len(context.vectors) == 0
+    assert len(context.face_vectors) == 0
+    assert not context.config.vector_index_path.exists()
+    assert not context.config.face_index_path.exists()
+    assert not context.config.thumbnails_dir.exists()
+    assert not context.config.face_crops_dir.exists()
+    categories = client.get("/api/categories").json()["categories"]
+    assert len(categories) == len(DEFAULT_CATEGORIES)
+    assert all(path.exists() for path in original_files)
+
+
+def test_reset_is_rejected_while_a_job_runs(
+    client: TestClient, context: AppContext
+) -> None:
+    release = threading.Event()
+    context.jobs.start("prueba", lambda job: release.wait(5) and None)
+
+    response = client.post("/api/system/reset")
 
     release.set()
     context.jobs.wait(5)

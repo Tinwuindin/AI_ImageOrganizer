@@ -366,14 +366,20 @@ export function mountOrganizer(root) {
   function announce() {
     const summary = job.summary ?? {};
     if (job.kind === 'organize' && summary.total !== undefined) {
+      const comp = summary.companions_moved
+        ? ` y ${plural(summary.companions_moved, 'archivo asociado', 'archivos asociados')}`
+        : '';
       toast(summary.failed
-        ? `Se movieron ${formatNumber(summary.moved)} archivos; ${formatNumber(summary.failed)} no se pudieron mover. Revisa el historial.`
-        : `Se ${summary.moved === 1 ? 'movió' : 'movieron'} ${plural(summary.moved, 'archivo')}.`, summary.failed ? 'error' : '');
+        ? `Se movieron ${formatNumber(summary.moved)} archivos${comp}; ${formatNumber(summary.failed)} no se pudieron mover. Revisa el historial.`
+        : `Se ${summary.moved === 1 ? 'movió' : 'movieron'} ${plural(summary.moved, 'archivo')}${comp}.`, summary.failed ? 'error' : '');
     }
     if (job.kind === 'undo' && summary.total !== undefined) {
+      const comp = summary.companions_restored
+        ? ` y ${plural(summary.companions_restored, 'archivo asociado', 'archivos asociados')}`
+        : '';
       toast(summary.failed
         ? `${formatNumber(summary.failed)} archivos no se pudieron restaurar: su lugar original está ocupado.`
-        : `Se ${summary.restored === 1 ? 'restauró' : 'restauraron'} ${plural(summary.restored, 'archivo')}.`, summary.failed ? 'error' : '');
+        : `Se ${summary.restored === 1 ? 'restauró' : 'restauraron'} ${plural(summary.restored, 'archivo')}${comp}.`, summary.failed ? 'error' : '');
     }
     if (job.state === 'failed') toast(`La tarea falló: ${job.error}`, 'error');
   }
